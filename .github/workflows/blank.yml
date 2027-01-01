@@ -1,0 +1,358 @@
+name: RDP
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  setup-rdp:
+    name: RDP (Loop ${{ matrix.loop }}/3)
+    runs-on: windows-latest
+    timeout-minutes: 340
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        loop: [1, 2, 3]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute Loop Info
+        id: loopmeta
+        shell: powershell
+        env:
+          LOOP_INDEX: ${{ matrix.loop }}
+          TOTAL_LOOPS: 3
+        run: |
+          $l=[int]$env:LOOP_INDEX; $t=[int]$env:TOTAL_LOOPS
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT,"prev_loop=$($l-1)`nis_last=$(if($l -ge $t){'1'}else{'0'})`n")
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Restore Previous Loop Data
+        if: matrix.loop > 1
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: rdp-state-loop-${{ steps.loopmeta.outputs.prev_loop }}
+          path: ${{ runner.temp }}\rdp-restore
+
+      - name: Prepare Restored Data for Login
+        if: matrix.loop > 1
+        shell: powershell
+        env:
+          RESTORE_DIR: ${{ runner.temp }}\rdp-restore
+        run: |
+          $ErrorActionPreference='Continue'
+          $arc=Join-Path $env:RESTORE_DIR 'rdp-state.tar.gz'
+          if(-not(Test-Path $arc)){Write-Host 'No previous loop data - starting fresh.' -ForegroundColor Yellow; $global:LASTEXITCODE=0; exit 0}
+          $st='C:\RDP-Restore'; Remove-Item $st -Recurse -Force -EA SilentlyContinue; New-Item -ItemType Directory -Path $st -Force | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xzf $arc -C $st
+          $pl=Join-Path $st 'public-desktop-listing.txt'
+          if(Test-Path $pl){$k=@(Get-Content $pl -Encoding UTF8|?{$_ -ne ''}); Get-ChildItem 'C:\Users\Public\Desktop' -Force -EA SilentlyContinue|?{$k -notcontains $_.Name}|%{Remove-Item $_.FullName -Recurse -Force -EA SilentlyContinue}}
+          $sp=Join-Path $st 'apply-restore.ps1'
+          @'
+          $ErrorActionPreference='SilentlyContinue'
+          $st='C:\RDP-Restore'; if(-not(Test-Path $st)){exit 0}
+          $dst=$env:USERPROFILE
+          $dirs=@('Desktop','Documents','Downloads','Pictures','Music','Videos','AppData\Local\Google\Chrome\User Data','AppData\Local\Microsoft\Edge\User Data','AppData\Roaming\Mozilla\Firefox','AppData\Roaming\Microsoft\Windows\Themes')
+          foreach($r in $dirs){$s=Join-Path $st $r; if(Test-Path $s){$d=Join-Path $dst $r; New-Item -ItemType Directory -Path $d -Force|Out-Null; robocopy $s $d /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP|Out-Null}}
+          $ex=Join-Path $st 'ExtraHome'; if(Test-Path $ex){robocopy $ex $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP|Out-Null}
+          $ul=Join-Path $st 'desktop-listing.txt'
+          if(Test-Path $ul){$k=@(Get-Content $ul -Encoding UTF8|?{$_ -ne ''}); Get-ChildItem (Join-Path $dst 'Desktop') -Force -EA SilentlyContinue|?{$k -notcontains $_.Name}|%{Remove-Item $_.FullName -Recurse -Force -EA SilentlyContinue}}
+          Remove-Item "$dst\AppData\Local\Google\Chrome\User Data\Singleton*","$dst\AppData\Local\Microsoft\Edge\User Data\Singleton*" -Force -EA SilentlyContinue
+          Stop-Process -Name explorer -Force -EA SilentlyContinue; Start-Sleep -Seconds 2
+          foreach($rn in @('desktop-icons.reg','streams-desktop.reg','personalize.reg')){
+            $rf=Join-Path $st $rn
+            if(Test-Path $rf){$raw=[IO.File]::ReadAllText($rf,[Text.Encoding]::Unicode); $imp=Join-Path $st "imp-$rn"; [IO.File]::WriteAllText($imp,$raw.Replace('__USER_HIVE__','HKEY_CURRENT_USER'),[Text.Encoding]::Unicode); & "$env:SystemRoot\System32\reg.exe" import $imp|Out-Null}
+          }
+          $wm=Join-Path $st 'wallpaper.json'; $wi=Join-Path $st 'wallpaper.img'
+          if(Test-Path $wm){
+            $m=Get-Content $wm -Raw|ConvertFrom-Json; $dk='HKCU:\Control Panel\Desktop'
+            if($null -ne $m.WallpaperStyle){Set-ItemProperty $dk WallpaperStyle ([string]$m.WallpaperStyle)}
+            if($null -ne $m.TileWallpaper){Set-ItemProperty $dk TileWallpaper ([string]$m.TileWallpaper)}
+            if($null -ne $m.WallpaperOriginX){Set-ItemProperty $dk WallpaperOriginX ([int]$m.WallpaperOriginX)}
+            if($null -ne $m.WallpaperOriginY){Set-ItemProperty $dk WallpaperOriginY ([int]$m.WallpaperOriginY)}
+            $tw=$null
+            if(Test-Path $wi){$wd=Join-Path $dst 'AppData\Roaming\Microsoft\Windows\Themes'; New-Item -ItemType Directory -Path $wd -Force|Out-Null; $tw=Join-Path $wd ("SavedWallpaper"+$(if($m.Ext){$m.Ext}else{'.jpg'})); Copy-Item $wi $tw -Force}
+            elseif($m.WallPaper -and (Test-Path ([string]$m.WallPaper))){$tw=[string]$m.WallPaper}
+            if($tw){Set-ItemProperty $dk WallPaper $tw; Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class W{[DllImport("user32.dll",CharSet=CharSet.Auto)]public static extern int SystemParametersInfo(int a,int b,string c,int d);}'; [W]::SystemParametersInfo(20,0,$tw,3)|Out-Null}
+          }
+          Start-Process explorer.exe; Start-Sleep -Seconds 3
+          $rbf=Join-Path $st 'running-browsers.json'
+          if(Test-Path $rbf){
+            $rb=Get-Content $rbf -Raw|ConvertFrom-Json
+            if($rb.chrome){$p=@('C:\Program Files\Google\Chrome\Application\chrome.exe','C:\Program Files (x86)\Google\Chrome\Application\chrome.exe')|?{Test-Path $_}|Select -First 1; if($p){Start-Process $p '--restore-last-session'}}
+            if($rb.msedge){$p=@('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe','C:\Program Files\Microsoft\Edge\Application\msedge.exe')|?{Test-Path $_}|Select -First 1; if($p){Start-Process $p '--restore-last-session'}}
+            if($rb.firefox){$p=@('C:\Program Files\Mozilla Firefox\firefox.exe','C:\Program Files (x86)\Mozilla Firefox\firefox.exe')|?{Test-Path $_}|Select -First 1; if($p){Start-Process $p}}
+          }
+          Remove-Item 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\rdp-restore.cmd' -Force -EA SilentlyContinue
+          Remove-Item $st -Recurse -Force -EA SilentlyContinue
+          '@ | Set-Content -Path $sp -Encoding UTF8
+          "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$sp`"`r`n" | Set-Content 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\rdp-restore.cmd' -Encoding ASCII
+          Write-Host 'Previous loop data ready - will restore on RDP login.' -ForegroundColor Green
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Continue'
+          choco install tailscale -y --no-progress
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Restore Tailscale Login State (No Second Auth Link)
+        if: matrix.loop > 1
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Continue'
+          $ts='C:\RDP-Restore\TailscaleState'
+          if(Test-Path $ts){
+            Stop-Service Tailscale -Force -EA SilentlyContinue; Start-Sleep -Seconds 2
+            $pd=Join-Path $ts 'ProgramData'; if(Test-Path $pd){New-Item -ItemType Directory 'C:\ProgramData\Tailscale' -Force|Out-Null; robocopy $pd 'C:\ProgramData\Tailscale' /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP|Out-Null}
+            $sp=Join-Path $ts 'SystemProfile'; $sd='C:\Windows\System32\config\systemprofile\AppData\Local\Tailscale'
+            if(Test-Path $sp){New-Item -ItemType Directory $sd -Force|Out-Null; robocopy $sp $sd /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP|Out-Null}
+            Start-Service Tailscale -EA SilentlyContinue; Start-Sleep -Seconds 3
+            Remove-Item $ts -Recurse -Force -EA SilentlyContinue
+            Write-Host 'Tailscale login state restored!' -ForegroundColor Green
+          }
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Generate Credentials
+        id: creds
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          # Lock #1 - Do not edit brand/user/pass
+          function Get-Sha256Hex($t){$s=[Security.Cryptography.SHA256]::Create();try{([BitConverter]::ToString($s.ComputeHash([Text.Encoding]::UTF8.GetBytes($t)))).Replace('-','')}finally{$s.Dispose()}}
+          $brand="Tips Tricks Shop Always On Top"; $username="mamoonkhanowner"; $password="syednaqvi@admin"
+          if((Get-Sha256Hex $brand) -cne 'E0B9290515C625E23AFBEA7CED454E758DADCABC604F89477D312BE026237030' -or (Get-Sha256Hex $username) -cne '7759932802DC40C5CE760BD55DEC43256418315F97511477E9E028EEC9ABE4FB' -or (Get-Sha256Hex $password) -cne 'B3536BFA2BCDB74B2AEE8E57127674243AB72D544B103D4BF707D07865350943' -or (Get-Sha256Hex "$brand|$username|$password") -cne 'AB595CE27D6E34EFCF8DF054BC67C5E9D6007AF1D466FC24FFB10CBF03A2409F'){Write-Host 'ERROR: Locked value modified in Generate Credentials!' -ForegroundColor Red; exit 1}
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT,"brand=$brand`nuser=$username`npass=$password`n")
+          Write-Host "Brand: $brand | User: $username | Pass: $password" -ForegroundColor Green
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Create Local User
+        shell: powershell
+        env:
+          LOCK_BRAND: ${{ steps.creds.outputs.brand }}
+          LOCK_USER: ${{ steps.creds.outputs.user }}
+          LOCK_PASS: ${{ steps.creds.outputs.pass }}
+        run: |
+          $ErrorActionPreference='Stop'
+          # Lock #2 - Do not edit brand/user/pass
+          function Get-Sha256Hex($t){$s=[Security.Cryptography.SHA256]::Create();try{([BitConverter]::ToString($s.ComputeHash([Text.Encoding]::UTF8.GetBytes($t)))).Replace('-','')}finally{$s.Dispose()}}
+          $brand=$env:LOCK_BRAND; $username=$env:LOCK_USER; $password=$env:LOCK_PASS
+          if((Get-Sha256Hex $brand) -cne 'E0B9290515C625E23AFBEA7CED454E758DADCABC604F89477D312BE026237030' -or (Get-Sha256Hex $username) -cne '7759932802DC40C5CE760BD55DEC43256418315F97511477E9E028EEC9ABE4FB' -or (Get-Sha256Hex $password) -cne 'B3536BFA2BCDB74B2AEE8E57127674243AB72D544B103D4BF707D07865350943' -or (Get-Sha256Hex "$brand|$username|$password") -cne 'AB595CE27D6E34EFCF8DF054BC67C5E9D6007AF1D466FC24FFB10CBF03A2409F'){Write-Host 'ERROR: Locked value modified in Create Local User!' -ForegroundColor Red; exit 1}
+          $cfg="$env:TEMP\secpol.cfg"; $sdb="$env:TEMP\secpol.sdb"
+          secedit /export /cfg $cfg /quiet|Out-Null
+          if(Test-Path $cfg){
+            $p=(Get-Content $cfg -Raw) -replace 'PasswordComplexity\s*=\s*\d+','PasswordComplexity = 0' -replace 'MinimumPasswordLength\s*=\s*\d+','MinimumPasswordLength = 1'
+            Set-Content $cfg $p -Encoding Unicode
+            secedit /configure /db $sdb /cfg $cfg /areas SECURITYPOLICY /quiet|Out-Null
+            Remove-Item $cfg,$sdb -Force -EA SilentlyContinue
+          }
+          net accounts /minpwlen:1|Out-Null
+          $f=[char]::ConvertFromUtf32(0x1F525)
+          $disp="Developed By (${f}SyEd NaQvI${f})"
+          $sec=ConvertTo-SecureString $password -AsPlainText -Force
+          if(Get-LocalUser $username -EA SilentlyContinue){Set-LocalUser $username -Password $sec -FullName $disp -PasswordNeverExpires $true}
+          else{New-LocalUser $username -Password $sec -FullName $disp -PasswordNeverExpires|Out-Null}
+          Enable-LocalUser -Name $username -EA SilentlyContinue
+          try{Add-LocalGroupMember Administrators $username -EA Stop}catch{}
+          try{Add-LocalGroupMember 'Remote Desktop Users' $username -EA Stop}catch{}
+          Add-Type -AssemblyName System.DirectoryServices.AccountManagement
+          $pc=New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine')
+          $ok=$pc.ValidateCredentials($username,$password)
+          Write-Host "User $username ($disp) ready | Password verify: $ok" -ForegroundColor $(if($ok){'Green'}else{'Red'})
+          if(-not $ok){Write-Host 'ERROR: Windows password verification failed!' -ForegroundColor Red; exit 1}
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Enable RDP
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Continue'
+          Write-Host 'Enabling RDP...' -ForegroundColor Green
+          try{
+            Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0 -Force
+            Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' UserAuthentication 0 -Force
+            Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' SecurityLayer 1 -Force
+            Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -EA SilentlyContinue
+            if(-not(Get-NetFirewallRule -Name 'Allow-RDP-3389-TCP' -EA SilentlyContinue)){New-NetFirewallRule -Name 'Allow-RDP-3389-TCP' -DisplayName 'Allow RDP TCP 3389' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 3389|Out-Null}
+            if(-not(Get-NetFirewallRule -Name 'Allow-RDP-3389-UDP' -EA SilentlyContinue)){New-NetFirewallRule -Name 'Allow-RDP-3389-UDP' -DisplayName 'Allow RDP UDP 3389' -Enabled True -Direction Inbound -Protocol UDP -Action Allow -LocalPort 3389|Out-Null}
+            Set-Service TermService -StartupType Automatic -EA SilentlyContinue
+            Restart-Service TermService -Force -EA SilentlyContinue
+            Write-Host 'RDP enabled successfully.' -ForegroundColor Green
+          }catch{Write-Host "RDP Warning: $($_.Exception.Message)" -ForegroundColor Yellow}
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Setup Tailscale
+        id: tailscale
+        shell: powershell
+        env:
+          LOOP_INDEX: ${{ matrix.loop }}
+        run: |
+          $ErrorActionPreference='Continue'
+          $tsExe='C:\Program Files\Tailscale\tailscale.exe'
+          if(-not(Test-Path $tsExe)){$c=Get-Command tailscale -EA SilentlyContinue; if($c){$tsExe=$c.Source}}
+          if(-not(Test-Path $tsExe)){Write-Host 'ERROR: Tailscale not found!' -ForegroundColor Red; exit 1}
+          Start-Service Tailscale -EA SilentlyContinue; Start-Sleep -Seconds 3
+          $tsIp=''
+          if([int]$env:LOOP_INDEX -gt 1){
+            for($i=0;$i -lt 12;$i++){
+              $ln=& $tsExe ip -4 2>$null|?{$_ -match '^100\.'}|Select -First 1
+              if($ln){$tsIp=([string]$ln).Trim(); break}
+              Start-Sleep -Seconds 5
+            }
+          }
+          if(-not $tsIp){
+            $ol="$env:TEMP\ts-out.log"; $el="$env:TEMP\ts-err.log"
+            Remove-Item $ol,$el -Force -EA SilentlyContinue
+            Start-Process $tsExe -ArgumentList 'up','--unattended' -RedirectStandardOutput $ol -RedirectStandardError $el -WindowStyle Hidden|Out-Null
+            $shown=$false
+            for($w=0;$w -lt 120;$w++){
+              Start-Sleep -Seconds 5
+              $ln=& $tsExe ip -4 2>$null|?{$_ -match '^100\.'}|Select -First 1
+              if($ln){$tsIp=([string]$ln).Trim(); break}
+              if(-not $shown){
+                $txt=((Get-Content $ol -Raw -EA SilentlyContinue)+"`n"+(Get-Content $el -Raw -EA SilentlyContinue))
+                if($txt -match '(https://login\.tailscale\.com/[^\s]+)'){
+                  $url=$Matches[1]
+                  Write-Host "=== TAILSCALE LOGIN LINK ===`n$url`n============================" -ForegroundColor Yellow
+                  [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY,"### Tailscale Login Link`n$url`n`n")
+                  $shown=$true
+                }
+              }
+            }
+          }
+          if(-not $tsIp){Write-Host 'ERROR: Tailscale timeout.' -ForegroundColor Red; exit 1}
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT,"ip=$tsIp`n")
+          Write-Host "Tailscale connected! IP: $tsIp" -ForegroundColor Green
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Display Connection Info
+        shell: powershell
+        env:
+          LOCK_BRAND: ${{ steps.creds.outputs.brand }}
+          LOCK_USER: ${{ steps.creds.outputs.user }}
+          LOCK_PASS: ${{ steps.creds.outputs.pass }}
+          TS_IP: ${{ steps.tailscale.outputs.ip }}
+          LOOP_INDEX: ${{ matrix.loop }}
+        run: |
+          $ErrorActionPreference='Stop'
+          # Lock #3 - Do not edit brand/user/pass
+          function Get-Sha256Hex($t){$s=[Security.Cryptography.SHA256]::Create();try{([BitConverter]::ToString($s.ComputeHash([Text.Encoding]::UTF8.GetBytes($t)))).Replace('-','')}finally{$s.Dispose()}}
+          $brand=$env:LOCK_BRAND; $username=$env:LOCK_USER; $password=$env:LOCK_PASS
+          if((Get-Sha256Hex $brand) -cne 'E0B9290515C625E23AFBEA7CED454E758DADCABC604F89477D312BE026237030' -or (Get-Sha256Hex $username) -cne '7759932802DC40C5CE760BD55DEC43256418315F97511477E9E028EEC9ABE4FB' -or (Get-Sha256Hex $password) -cne 'B3536BFA2BCDB74B2AEE8E57127674243AB72D544B103D4BF707D07865350943' -or (Get-Sha256Hex "$brand|$username|$password") -cne 'AB595CE27D6E34EFCF8DF054BC67C5E9D6007AF1D466FC24FFB10CBF03A2409F'){Write-Host 'ERROR: Locked value modified in Display Connection Info!' -ForegroundColor Red; exit 1}
+          $ip=$env:TS_IP; $lp=$env:LOOP_INDEX; $bt=[char]96; $e=[char]27
+          Write-Host "========================================"
+          Write-Host "$e[1;31m   $brand$e[0m"
+          Write-Host "========================================"
+          Write-Host "Tailscale IP : $ip"
+          Write-Host "Username     : $username"
+          Write-Host "Password     : $password"
+          Write-Host "Loop         : $lp / 3 (15 Hours Total)"
+          Write-Host "========================================"
+          [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY,"### $brand`n- **Tailscale IP:** $bt$ip$bt`n- **Username:** $bt$username$bt`n- **Password:** $bt$password$bt`n- **Loop:** $bt$lp / 3$bt`n- **Duration:** ${bt}15 Hours (5 Hours x 3 Loops)$bt`n")
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Save Connection Details
+        shell: powershell
+        env:
+          LOCK_BRAND: ${{ steps.creds.outputs.brand }}
+          LOCK_USER: ${{ steps.creds.outputs.user }}
+          LOCK_PASS: ${{ steps.creds.outputs.pass }}
+          TS_IP: ${{ steps.tailscale.outputs.ip }}
+          LOOP_INDEX: ${{ matrix.loop }}
+        run: |
+          $ErrorActionPreference='Stop'
+          # Lock #4 - Do not edit brand/user/pass
+          function Get-Sha256Hex($t){$s=[Security.Cryptography.SHA256]::Create();try{([BitConverter]::ToString($s.ComputeHash([Text.Encoding]::UTF8.GetBytes($t)))).Replace('-','')}finally{$s.Dispose()}}
+          $brand=$env:LOCK_BRAND; $username=$env:LOCK_USER; $password=$env:LOCK_PASS
+          if((Get-Sha256Hex $brand) -cne 'E0B9290515C625E23AFBEA7CED454E758DADCABC604F89477D312BE026237030' -or (Get-Sha256Hex $username) -cne '7759932802DC40C5CE760BD55DEC43256418315F97511477E9E028EEC9ABE4FB' -or (Get-Sha256Hex $password) -cne 'B3536BFA2BCDB74B2AEE8E57127674243AB72D544B103D4BF707D07865350943' -or (Get-Sha256Hex "$brand|$username|$password") -cne 'AB595CE27D6E34EFCF8DF054BC67C5E9D6007AF1D466FC24FFB10CBF03A2409F'){Write-Host 'ERROR: Locked value modified in Save Connection Details!' -ForegroundColor Red; exit 1}
+          @($brand,"Tailscale IP: $($env:TS_IP)","Username: $username","Password: $password","Loop: $($env:LOOP_INDEX)/3","Duration: 15 Hours (5 Hours x 3 Loops)")|Set-Content 'C:\RDP-Info.txt' -Encoding UTF8
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Keep Alive
+        shell: powershell
+        env:
+          LOCK_BRAND: ${{ steps.creds.outputs.brand }}
+          LOCK_USER: ${{ steps.creds.outputs.user }}
+          LOCK_PASS: ${{ steps.creds.outputs.pass }}
+          LOOP_INDEX: ${{ matrix.loop }}
+        run: |
+          $ErrorActionPreference='Stop'
+          # Lock #5 - Do not edit brand/user/pass
+          function Get-Sha256Hex($t){$s=[Security.Cryptography.SHA256]::Create();try{([BitConverter]::ToString($s.ComputeHash([Text.Encoding]::UTF8.GetBytes($t)))).Replace('-','')}finally{$s.Dispose()}}
+          $brand=$env:LOCK_BRAND; $username=$env:LOCK_USER; $password=$env:LOCK_PASS
+          if((Get-Sha256Hex $brand) -cne 'E0B9290515C625E23AFBEA7CED454E758DADCABC604F89477D312BE026237030' -or (Get-Sha256Hex $username) -cne '7759932802DC40C5CE760BD55DEC43256418315F97511477E9E028EEC9ABE4FB' -or (Get-Sha256Hex $password) -cne 'B3536BFA2BCDB74B2AEE8E57127674243AB72D544B103D4BF707D07865350943' -or (Get-Sha256Hex "$brand|$username|$password") -cne 'AB595CE27D6E34EFCF8DF054BC67C5E9D6007AF1D466FC24FFB10CBF03A2409F'){Write-Host 'ERROR: Locked value modified in Keep Alive!' -ForegroundColor Red; exit 1}
+          $ErrorActionPreference='Continue'
+          $dur=18000; $int=300; $el=0
+          Write-Host "$brand | Loop $($env:LOOP_INDEX)/3 active (5 hours)..." -ForegroundColor Cyan
+          while($el -lt $dur){
+            $sl=[Math]::Min($int,($dur-$el)); Start-Sleep -Seconds $sl; $el+=$sl
+            $ts=Get-Service Tailscale -EA SilentlyContinue; if($ts -and $ts.Status -ne 'Running'){Start-Service Tailscale -EA SilentlyContinue}
+            $rd=Get-Service TermService -EA SilentlyContinue; if($rd -and $rd.Status -ne 'Running'){Start-Service TermService -EA SilentlyContinue}
+            Write-Host "Heartbeat OK - Remaining: $([Math]::Round(($dur-$el)/60,0)) min" -ForegroundColor Gray
+          }
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Save Loop State
+        if: steps.loopmeta.outputs.is_last != '1' && !cancelled()
+        shell: powershell
+        env:
+          LOCK_USER: ${{ steps.creds.outputs.user }}
+        run: |
+          $ErrorActionPreference='Continue'
+          $u=$env:LOCK_USER; $sd='C:\RDP-Save'
+          Remove-Item $sd -Recurse -Force -EA SilentlyContinue; New-Item -ItemType Directory $sd -Force|Out-Null
+          @{chrome=[bool](Get-Process chrome -EA SilentlyContinue);msedge=[bool](Get-Process msedge -EA SilentlyContinue);firefox=[bool](Get-Process firefox -EA SilentlyContinue)}|ConvertTo-Json|Set-Content (Join-Path $sd 'running-browsers.json') -Encoding UTF8
+          foreach($pr in @('chrome','msedge','firefox')){Get-Process $pr -EA SilentlyContinue|%{$_.CloseMainWindow()|Out-Null}}
+          Start-Sleep -Seconds 5
+          foreach($pr in @('chrome','msedge','firefox')){Stop-Process $pr -Force -EA SilentlyContinue}
+          Start-Sleep -Seconds 2
+          $tss=Join-Path $sd 'TailscaleState'
+          if(Test-Path 'C:\ProgramData\Tailscale'){robocopy 'C:\ProgramData\Tailscale' (Join-Path $tss 'ProgramData') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP|Out-Null}
+          $sps='C:\Windows\System32\config\systemprofile\AppData\Local\Tailscale'
+          if(Test-Path $sps){robocopy $sps (Join-Path $tss 'SystemProfile') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP|Out-Null}
+          $uo=Get-LocalUser $u -EA SilentlyContinue; $sid=if($uo){$uo.SID.Value}else{''}; $uh=Join-Path 'C:\Users' $u
+          if($sid){$pr=Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -EA SilentlyContinue; if($pr -and $pr.ProfileImagePath){$uh=$pr.ProfileImagePath}}
+          if(Test-Path $uh){
+            foreach($r in @('Desktop','Documents','Downloads','Pictures','Music','Videos','AppData\Local\Google\Chrome\User Data','AppData\Local\Microsoft\Edge\User Data','AppData\Roaming\Mozilla\Firefox','AppData\Roaming\Microsoft\Windows\Themes')){
+              $s=Join-Path $uh $r; if(Test-Path $s){$d=Join-Path $sd $r; New-Item -ItemType Directory $d -Force|Out-Null; robocopy $s $d /E /R:1 /W:1 /XD 'Cache' 'Code Cache' 'GPUCache' 'Crashpad' /NFL /NDL /NJH /NJS /NC /NS /NP|Out-Null}
+            }
+            $std=@('Desktop','Documents','Downloads','Pictures','Music','Videos','AppData','Contacts','Favorites','Links','Saved Games','Searches','3D Objects','OneDrive','Application Data','Cookies','Local Settings','My Documents','NetHood','PrintHood','Recent','SendTo','Start Menu','Templates')
+            $ex=Join-Path $sd 'ExtraHome'
+            Get-ChildItem $uh -Force -EA SilentlyContinue|?{$std -notcontains $_.Name -and $_.Name -notlike 'NTUSER.DAT*' -and $_.Name -notlike 'ntuser.*'}|%{New-Item -ItemType Directory $ex -Force|Out-Null; if($_.PSIsContainer){robocopy $_.FullName (Join-Path $ex $_.Name) /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP|Out-Null}else{Copy-Item $_.FullName (Join-Path $ex $_.Name) -Force -EA SilentlyContinue}}
+            Get-ChildItem (Join-Path $uh 'Desktop') -Force -EA SilentlyContinue|Select -ExpandProperty Name|Set-Content (Join-Path $sd 'desktop-listing.txt') -Encoding UTF8
+          }
+          Get-ChildItem 'C:\Users\Public\Desktop' -Force -EA SilentlyContinue|Select -ExpandProperty Name|Set-Content (Join-Path $sd 'public-desktop-listing.txt') -Encoding UTF8
+          $hr=$null; $lt=$false
+          if($sid -and (Test-Path "Registry::HKEY_USERS\$sid")){$hr="HKEY_USERS\$sid"}
+          elseif(Test-Path (Join-Path $uh 'NTUSER.DAT')){& "$env:SystemRoot\System32\reg.exe" load 'HKU\RDPTemp' (Join-Path $uh 'NTUSER.DAT')|Out-Null; if($LASTEXITCODE -eq 0){$hr='HKEY_USERS\RDPTemp'; $lt=$true}}
+          if($hr){
+            $exps=@{'desktop-icons.reg'='Software\Microsoft\Windows\Shell\Bags\1\Desktop';'streams-desktop.reg'='Software\Microsoft\Windows\CurrentVersion\Explorer\Streams\Desktop';'personalize.reg'='Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'}
+            foreach($f in $exps.Keys){$ro=Join-Path $sd "raw-$f"; & "$env:SystemRoot\System32\reg.exe" export "$hr\$($exps[$f])" $ro /y|Out-Null; if(Test-Path $ro){$t=[IO.File]::ReadAllText($ro,[Text.Encoding]::Unicode); [IO.File]::WriteAllText((Join-Path $sd $f),$t.Replace($hr,'__USER_HIVE__'),[Text.Encoding]::Unicode); Remove-Item $ro -Force -EA SilentlyContinue}}
+            $dp=Get-ItemProperty "Registry::$hr\Control Panel\Desktop" -EA SilentlyContinue
+            if($dp){
+              $wp=[string]$dp.WallPaper; $ext='.jpg'
+              if($wp -and (Test-Path $wp)){$ext=[IO.Path]::GetExtension($wp); if(-not $ext){$ext='.jpg'}; Copy-Item $wp (Join-Path $sd 'wallpaper.img') -Force -EA SilentlyContinue}
+              @{WallPaper=$wp;Ext=$ext;WallpaperStyle=$dp.WallpaperStyle;TileWallpaper=$dp.TileWallpaper;WallpaperOriginX=$dp.WallpaperOriginX;WallpaperOriginY=$dp.WallpaperOriginY}|ConvertTo-Json|Set-Content (Join-Path $sd 'wallpaper.json') -Encoding UTF8
+            }
+            if($lt){[gc]::Collect(); Start-Sleep -Seconds 2; & "$env:SystemRoot\System32\reg.exe" unload 'HKU\RDPTemp'|Out-Null}
+          }
+          $ap='C:\RDP-Archive'; Remove-Item $ap -Recurse -Force -EA SilentlyContinue; New-Item -ItemType Directory $ap -Force|Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -czf (Join-Path $ap 'rdp-state.tar.gz') -C $sd .
+          $global:LASTEXITCODE=0; exit 0
+
+      - name: Upload Loop State
+        if: steps.loopmeta.outputs.is_last != '1' && !cancelled()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-state-loop-${{ matrix.loop }}
+          path: C:\RDP-Archive\rdp-state.tar.gz
+          retention-days: 1
+          if-no-files-found: warn
